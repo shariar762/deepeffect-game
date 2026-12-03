@@ -345,7 +345,7 @@
   </div>
 
   <!-- WEEKLY -->
-  <div class="sec"><h2>📆 Weekly Quests <span class="r" id="weekTag"></span></h2><div id="weekList"></div></div>
+  <div class="sec"><h2>📆 Weekly Quests <span class="r" id="weekTag"></span></h2><div id="weekList"></div><div class="s" id="weekHistLine" style="margin-top:8px;color:var(--muted);font-size:.74rem"></div></div>
 
   <!-- END -->
   <div class="sec" style="display:flex;gap:10px">
@@ -524,6 +524,7 @@ function load(){
   if(!s.deals)s.deals=[]; if(!s.revByMonth)s.revByMonth={}; if(!s.notes)s.notes={};   // migrate older saves
   if(!s.startDate)s.startDate=dstr();
   if(s.lastBackup===undefined)s.lastBackup=null;
+  if(!s.weekHist)s.weekHist={};   // finished weeks: {'2026-W49':{done:{...},rest,xp}}
   if(s.today&&s.today.rest===undefined)s.today.rest=false;
   if(s.today&&s.today.skillHrs===undefined)s.today.skillHrs=0;
   return s;
@@ -531,7 +532,13 @@ function load(){
 // Roll over a stale day — MUST run after S + all const helpers are initialized (avoids a TDZ crash)
 function rolloverIfNeeded(){
   if(!S.today||S.today.date!==dstr()){ if(S.today&&!S.today.done)finalize(S,true); S.today=freshDay(dstr()); }
-  if(!S.week||S.week.id!==wkid())S.week={id:wkid(),done:{}};
+  if(!S.week||S.week.id!==wkid()){
+    if(S.week&&S.week.id&&!S.weekHist[S.week.id]){   // keep last week's record before starting a new one
+      const done=Object.assign({},S.week.done||{});
+      S.weekHist[S.week.id]={done,rest:!!S.week.rest,xp:WEEKLY.reduce((x,w)=>x+(done[w.id]?w.xp:0),0)};
+    }
+    S.week={id:wkid(),done:{}};
+  }
   save({auto:true});   // automatic: does not count as a new edit, so it never overwrites newer cloud data
 }
 // Save locally; a real edit gets a timestamp and is pushed to the cloud (if signed in)
@@ -646,6 +653,9 @@ function render(){
   $('weekList').innerHTML=WEEKLY.map(w=>{const d=S.week.done[w.id];
     return `<div class="wk ${d?'done':''}" data-week="${w.id}"><div class="ck">✓</div><div class="ico">${w.emo}</div>
       <div class="body"><div class="t">${w.t}</div><div class="s">${w.s}</div></div><div class="xp">+${w.xp}</div></div>`;}).join('');
+  const pw=Object.keys(S.weekHist).sort().slice(-4).reverse();
+  $('weekHistLine').textContent=pw.length?'Past weeks: '+pw.map(id=>{const h=S.weekHist[id],n=WEEKLY.filter(w=>h.done&&h.done[w.id]).length;
+    return id.split('-')[1]+' '+n+'/'+WEEKLY.length+(h.rest?' 🛡️':'');}).join(' · '):'';
 
   const e=$('endBtn');if(t.done){e.classList.add('done');e.textContent='✅ Day saved — back tomorrow';}
   else{e.classList.remove('done');e.textContent=isOffToday()?'🌴 END OFF-DAY':'🏁 END DAY & SAVE';}
@@ -833,7 +843,7 @@ setInterval(render,60000); // keep NOW + clock live
 // ☁️ Cloud sync — Google sign-in + Firestore. Same progress on PC, laptop and phone.
 import {initializeApp} from "https://www.gstatic.com/firebasejs/13.4.0/firebase-app.js";
 import {getAuth,GoogleAuthProvider,signInWithPopup,signInWithRedirect,onAuthStateChanged,signOut} from "https://www.gstatic.com/firebasejs/13.4.0/firebase-auth.js";
-import {initializeFirestore,persistentLocalCache,persistentMultipleTabManager,doc,getDocFromServer,getDoc,setDoc,onSnapshot} from "https://www.gstatic.com/firebasejs/13.4.0/firebase-firestore.js";
+import {initializeFirestore,persistentLocalCache,persistentMultipleTabManager,doc,getDocFromServer,getDoc,writeBatch,onSnapshot} from "https://www.gstatic.com/firebasejs/13.4.0/firebase-firestore.js";
 
 const firebaseConfig = {
   apiKey: "AIzaSyDqXbFop_BMxr4bnLV4AYisihLnvhbge6I",
@@ -847,13 +857,53 @@ const app=initializeApp(firebaseConfig);
 const auth=getAuth(app);
 const db=initializeFirestore(app,{localCache:persistentLocalCache({tabManager:persistentMultipleTabManager()})});   // works offline, syncs when back online
 const btn=$('syncBtn'); btn.style.display='';
-let ref=null, unsub=null, timer=null, ready=false;
+let ref=null, uid=null, unsub=null, timer=null, ready=false;
+let known={};   // month -> {rev, str}: what the cloud holds for each month, so only changed months are re-sent
 function ui(t,c){btn.textContent=t; btn.className='sync'+(c?' '+c:'');}
+function adopt(remote){ applyState(remote); S.syncUid=uid; localStorage.setItem(KEY,JSON.stringify(S)); }   // take the cloud copy
+
+/* Cloud layout (v2) — grows month by month, no size ceiling:
+   users/{uid}/game/state      → {v:2, core: everything except day history & notes, updatedAt, months:{'2026-12':rev,...}}
+   users/{uid}/months/2026-12  → {data: {hist:{...}, notes:{...}} for that month, rev}                       */
+const monthRef=m=>doc(db,'users',uid,'months',m);
+function splitState(st){
+  const core={}; for(const k in st) if(k!=='hist'&&k!=='notes'&&k!=='syncUid') core[k]=st[k];
+  const mo={}, add=(f,ds,v)=>{const m=ds.slice(0,7);(mo[m]=mo[m]||{hist:{},notes:{}})[f][ds]=v;};
+  for(const ds in (st.hist||{})) add('hist',ds,st.hist[ds]);
+  for(const ds in (st.notes||{})) add('notes',ds,st.notes[ds]);
+  const months={}; for(const m in mo) months[m]=JSON.stringify(mo[m]);
+  return {core:JSON.stringify(core), months};
+}
+function joinState(coreStr,monthStrs){
+  const st=JSON.parse(coreStr); st.hist={}; st.notes={};
+  for(const m in monthStrs){ const v=JSON.parse(monthStrs[m]); Object.assign(st.hist,v.hist||{}); Object.assign(st.notes,v.notes||{}); }
+  return st;
+}
+async function fresh(r){ try{ return await getDocFromServer(r); }catch(e){ return await getDoc(r); } }
+// Read the cloud copy. Returns null (nothing there yet) or {state, newKnown}
+async function pull(snap){
+  const d=snap.data();
+  if(d.v!==2) return {state:JSON.parse(d.data), newKnown:{}};          // old single-document save → upgraded on next push
+  const revs=d.months||{}, strs={}, nk={};
+  await Promise.all(Object.keys(revs).map(async m=>{
+    if(known[m]&&known[m].rev===revs[m]){ strs[m]=known[m].str; nk[m]=known[m]; return; }   // unchanged month: reuse
+    const ms=await fresh(monthRef(m)); if(ms.exists()){ strs[m]=ms.data().data; nk[m]={rev:revs[m],str:strs[m]}; }
+  }));
+  return {state:joinState(d.core,strs), newKnown:nk};
+}
 
 async function push(){ if(!ref||!ready)return; clearTimeout(timer); timer=null;
-  S.syncUid=auth.currentUser.uid; localStorage.setItem(KEY,JSON.stringify(S));
-  try{ await setDoc(ref,{data:JSON.stringify(S),updatedAt:S.updatedAt||0}); ui('☁️ Synced','on'); }
-  catch(e){ console.error(e); ui('⚠️ Sync error','off'); } }
+  S.syncUid=uid; localStorage.setItem(KEY,JSON.stringify(S));
+  try{
+    const sp=splitState(S), b=writeBatch(db), revs={}, nk={}, now=S.updatedAt||Date.now();
+    for(const m in sp.months){
+      if(known[m]&&known[m].str===sp.months[m]){ revs[m]=known[m].rev; nk[m]=known[m]; continue; }
+      revs[m]=now; nk[m]={rev:now,str:sp.months[m]}; b.set(monthRef(m),{data:sp.months[m],rev:now});
+    }
+    for(const m in known) if(!(m in sp.months)) b.delete(monthRef(m));   // month emptied (e.g. Start Over)
+    b.set(ref,{v:2,core:sp.core,updatedAt:S.updatedAt||0,months:revs});
+    await b.commit(); known=nk; ui('☁️ Synced','on');
+  }catch(e){ console.error(e); ui('⚠️ Sync error','off'); } }
 cloudPush=()=>{ if(!ref||!ready)return; ui('☁️ Saving…','on'); clearTimeout(timer); timer=setTimeout(push,800); };
 window.cloudFlush=()=> (ref&&ready) ? push() : null;
 addEventListener('pagehide',()=>{ if(timer)push(); });
@@ -867,23 +917,26 @@ btn.onclick=async()=>{
 };
 
 onAuthStateChanged(auth,async u=>{
-  if(unsub){unsub();unsub=null;} ref=null; ready=false;
+  if(unsub){unsub();unsub=null;} ref=null; uid=null; ready=false; known={};
   if(!u){ ui('☁️ Sign in to sync'); return; }
-  ui('☁️ Syncing…','on');
-  ref=doc(db,'users',u.uid,'game','state');
-  let snap; try{ snap=await getDocFromServer(ref); }catch(e){ try{snap=await getDoc(ref);}catch(e2){ console.error(e2); ui('⚠️ Sync error','off'); return; } }
-  if(snap.exists()){
-    const remote=JSON.parse(snap.data().data);
-    // Keep this device's data only if it was already synced to this account and has newer edits (made offline)
-    const localNewer = S.syncUid===u.uid && (S.updatedAt||0) > (remote.updatedAt||0);
-    if(localNewer){ ready=true; await push(); }
-    else { applyState(remote); ready=true; toast('☁️ Progress loaded from cloud'); }
-  } else { ready=true; await push(); toast('☁️ Progress uploaded to cloud'); }   // first device: upload what's here
+  ui('☁️ Syncing…','on'); uid=u.uid;
+  ref=doc(db,'users',uid,'game','state');
+  try{
+    const snap=await fresh(ref);
+    if(snap.exists()){
+      const {state:remote,newKnown}=await pull(snap); known=newKnown;
+      // Keep this device's data only if it was already synced to this account and has newer edits (made offline)
+      const localNewer = S.syncUid===uid && (S.updatedAt||0) > (remote.updatedAt||0);
+      if(localNewer||snap.data().v!==2){ if(!localNewer)adopt(remote); ready=true; await push(); if(!localNewer)toast('☁️ Progress loaded from cloud'); }
+      else { adopt(remote); ready=true; toast('☁️ Progress loaded from cloud'); }
+    } else { ready=true; await push(); toast('☁️ Progress uploaded to cloud'); }   // first device: upload what's here
+  }catch(e){ console.error(e); ui('⚠️ Sync error','off'); return; }
   ui('☁️ Synced','on');
-  unsub=onSnapshot(ref,s=>{   // live updates from your other devices
-    if(!s.exists()||s.metadata.hasPendingWrites)return;
-    const remote=JSON.parse(s.data().data);
-    if((remote.updatedAt||0)>(S.updatedAt||0)){ applyState(remote); toast('🔄 Updated from another device'); }
+  unsub=onSnapshot(ref,async s=>{   // live updates from your other devices
+    if(!s.exists()||s.metadata.hasPendingWrites||s.data().v!==2)return;
+    if((s.data().updatedAt||0)<=(S.updatedAt||0))return;
+    try{ const {state:remote,newKnown}=await pull(s); known=newKnown; adopt(remote); toast('🔄 Updated from another device'); }
+    catch(e){ console.error(e); ui('⚠️ Sync error','off'); }
   },e=>{ console.error(e); ui('⚠️ Sync error','off'); });
 });
 </script>
