@@ -29,6 +29,11 @@
 
   /* header */
   .top{display:flex;align-items:center;justify-content:space-between;margin-bottom:14px}
+  .sync{background:var(--glass2);border:1px solid var(--line2);color:var(--text);border-radius:999px;padding:7px 12px;
+    font-weight:700;font-size:.72rem;font-family:inherit;cursor:pointer;white-space:nowrap;max-width:46%;overflow:hidden;text-overflow:ellipsis}
+  .sync.on{border-color:rgba(74,222,128,.45);color:var(--green)}
+  .sync.off{border-color:rgba(255,107,138,.45);color:var(--red)}
+  .sync:active{transform:scale(.95)}
   .brand{font-size:1.45rem;font-weight:900;letter-spacing:-.5px;
     background:linear-gradient(100deg,var(--gold),var(--coral));-webkit-background-clip:text;background-clip:text;color:transparent}
   .brand span{font-weight:600;font-size:.72rem;color:var(--muted);display:block;letter-spacing:.4px;-webkit-text-fill-color:var(--muted)}
@@ -258,6 +263,7 @@
 <div class="wrap">
   <div class="top">
     <div class="brand">LIFE RPG<span>Shariar · 🥚 Rookie → 👑 $5M Boss</span></div>
+    <button class="sync" id="syncBtn" style="display:none">☁️ Sign in to sync</button>
   </div>
 
   <div class="herostats">
@@ -518,9 +524,18 @@ function load(){
 function rolloverIfNeeded(){
   if(!S.today||S.today.date!==dstr()){ if(S.today&&!S.today.done)finalize(S,true); S.today=freshDay(dstr()); }
   if(!S.week||S.week.id!==wkid())S.week={id:wkid(),done:{}};
-  save();
+  save({auto:true});   // automatic: does not count as a new edit, so it never overwrites newer cloud data
 }
-const save=()=>localStorage.setItem(KEY,JSON.stringify(S));
+// Save locally; a real edit gets a timestamp and is pushed to the cloud (if signed in)
+let cloudPush=null;   // set by the cloud-sync module below
+function save(o){
+  const auto=o&&o.auto;
+  if(!auto)S.updatedAt=Date.now();
+  localStorage.setItem(KEY,JSON.stringify(S));
+  if(!auto&&cloudPush)cloudPush();
+}
+// Replace the whole state (cloud data arrived from another device)
+function applyState(d){ localStorage.setItem(KEY,JSON.stringify(d)); S=load(); rolloverIfNeeded(); render(); }
 const mult=c=>c>=30?2:c>=7?1.5:c>=3?1.2:1;
 function curMonth(){const p=bdParts();return p.year+'-'+p.month;}
 function totalRev(){return Object.values(S.revByMonth).reduce((a,b)=>a+b,0);}
@@ -745,7 +760,8 @@ $('resetBtn').onclick=()=>{ if(confirm('Reset today\'s checks? (history stays)')
 $('wipeBtn').onclick=()=>{
   if(confirm('Start Over? This ERASES everything — XP, streak, history, deals, notes — and restarts at Day 1 today. Cannot be undone.')
    && confirm('Are you 100% sure? Tip: tap 💾 Backup first if you might want this data later.')){
-    localStorage.removeItem(KEY); location.reload();
+    localStorage.removeItem(KEY); S=load(); save();
+    Promise.resolve(window.cloudFlush&&window.cloudFlush()).finally(()=>location.reload());
   }
 };
 
@@ -777,7 +793,8 @@ $('nudgeBtn').onclick=doBackup;
 $('importBtn').onclick=()=>$('importFile').click();
 $('importFile').onchange=ev=>{const f=ev.target.files[0];if(!f)return;const r=new FileReader();
   r.onload=()=>{try{const d=JSON.parse(r.result);if(!d||typeof d!=='object')throw 0;
-    localStorage.setItem(KEY,JSON.stringify(d));toast('📥 Restored! Reloading…');setTimeout(()=>location.reload(),700);}
+    S=d; save(); toast('📥 Restored! Reloading…');
+    Promise.all([Promise.resolve(window.cloudFlush&&window.cloudFlush()),new Promise(r=>setTimeout(r,700))]).finally(()=>location.reload());}
     catch(e){toast('❌ Invalid backup file');}};
   r.readAsText(f);};
 
@@ -803,6 +820,64 @@ let tt;function toast(m){const el=$('toast');el.textContent=m;el.classList.add('
 rolloverIfNeeded(); // safe here: S and all helpers are now initialized
 render();
 setInterval(render,60000); // keep NOW + clock live
+</script>
+<script type="module">
+// ☁️ Cloud sync — Google sign-in + Firestore. Same progress on PC, laptop and phone.
+import {initializeApp} from "https://www.gstatic.com/firebasejs/13.4.0/firebase-app.js";
+import {getAuth,GoogleAuthProvider,signInWithPopup,signInWithRedirect,onAuthStateChanged,signOut} from "https://www.gstatic.com/firebasejs/13.4.0/firebase-auth.js";
+import {initializeFirestore,persistentLocalCache,persistentMultipleTabManager,doc,getDocFromServer,getDoc,setDoc,onSnapshot} from "https://www.gstatic.com/firebasejs/13.4.0/firebase-firestore.js";
+
+const firebaseConfig = {
+  apiKey: "AIzaSyDqXbFop_BMxr4bnLV4AYisihLnvhbge6I",
+  authDomain: "life-rpg-cdf83.firebaseapp.com",
+  projectId: "life-rpg-cdf83",
+  storageBucket: "life-rpg-cdf83.firebasestorage.app",
+  messagingSenderId: "176198399967",
+  appId: "1:176198399967:web:6a4f615814e2911dc9b66a"
+};
+const app=initializeApp(firebaseConfig);
+const auth=getAuth(app);
+const db=initializeFirestore(app,{localCache:persistentLocalCache({tabManager:persistentMultipleTabManager()})});   // works offline, syncs when back online
+const btn=$('syncBtn'); btn.style.display='';
+let ref=null, unsub=null, timer=null, ready=false;
+function ui(t,c){btn.textContent=t; btn.className='sync'+(c?' '+c:'');}
+
+async function push(){ if(!ref||!ready)return; clearTimeout(timer); timer=null;
+  S.syncUid=auth.currentUser.uid; localStorage.setItem(KEY,JSON.stringify(S));
+  try{ await setDoc(ref,{data:JSON.stringify(S),updatedAt:S.updatedAt||0}); ui('☁️ Synced','on'); }
+  catch(e){ console.error(e); ui('⚠️ Sync error','off'); } }
+cloudPush=()=>{ if(!ref||!ready)return; ui('☁️ Saving…','on'); clearTimeout(timer); timer=setTimeout(push,800); };
+window.cloudFlush=()=> (ref&&ready) ? push() : null;
+addEventListener('pagehide',()=>{ if(timer)push(); });
+
+btn.onclick=async()=>{
+  if(auth.currentUser){ if(confirm('Sign out of cloud sync on this device?\n(Your progress stays in the cloud and on this device.)')){ if(timer)await push(); await signOut(auth);} return; }
+  const pr=new GoogleAuthProvider();
+  try{ await signInWithPopup(auth,pr); }
+  catch(e){ if(e.code==='auth/popup-blocked')return signInWithRedirect(auth,pr);
+    if(e.code!=='auth/popup-closed-by-user'&&e.code!=='auth/cancelled-popup-request'){console.error(e);toast('❌ Sign-in failed: '+e.code);} }
+};
+
+onAuthStateChanged(auth,async u=>{
+  if(unsub){unsub();unsub=null;} ref=null; ready=false;
+  if(!u){ ui('☁️ Sign in to sync'); return; }
+  ui('☁️ Syncing…','on');
+  ref=doc(db,'users',u.uid,'game','state');
+  let snap; try{ snap=await getDocFromServer(ref); }catch(e){ try{snap=await getDoc(ref);}catch(e2){ console.error(e2); ui('⚠️ Sync error','off'); return; } }
+  if(snap.exists()){
+    const remote=JSON.parse(snap.data().data);
+    // Keep this device's data only if it was already synced to this account and has newer edits (made offline)
+    const localNewer = S.syncUid===u.uid && (S.updatedAt||0) > (remote.updatedAt||0);
+    if(localNewer){ ready=true; await push(); }
+    else { applyState(remote); ready=true; toast('☁️ Progress loaded from cloud'); }
+  } else { ready=true; await push(); toast('☁️ Progress uploaded to cloud'); }   // first device: upload what's here
+  ui('☁️ Synced','on');
+  unsub=onSnapshot(ref,s=>{   // live updates from your other devices
+    if(!s.exists()||s.metadata.hasPendingWrites)return;
+    const remote=JSON.parse(s.data().data);
+    if((remote.updatedAt||0)>(S.updatedAt||0)){ applyState(remote); toast('🔄 Updated from another device'); }
+  },e=>{ console.error(e); ui('⚠️ Sync error','off'); });
+});
 </script>
 </body>
 </html>
