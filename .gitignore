@@ -6,3 +6,6 @@ Desktop.ini
 .vscode/
 .idea/
 node_modules/
+
+# Private notes (kept on this PC only)
+docs/

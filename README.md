@@ -21,9 +21,5 @@ Built as a single `index.html` — no build step, no dependencies. Progress is s
 3. Repo → **Settings → Pages → Source: `main` branch, `/root`** → Save.
 4. Open the link GitHub gives you (e.g. `https://<username>.github.io/deepeffect-game/`).
 
-## Docs
-- [`docs/DEEPEFFECT_OPERATING_SYSTEM.md`](docs/DEEPEFFECT_OPERATING_SYSTEM.md) — the business strategy & path to $5M.
-- [`docs/ROUTINE_GAME.md`](docs/ROUTINE_GAME.md) — the routine/game design this app implements.
-
 ---
 *Discipline beats motivation. Follow the checklist, not the mood.*
